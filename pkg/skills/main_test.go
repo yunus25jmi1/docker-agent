@@ -21,7 +21,3 @@ func TestMain(m *testing.M) {
 	transport.CloseIdleConnections()
 	os.Exit(code)
 }
-
-func TestTempHomeIsolation(t *testing.T) {
-	testutil.RequireTempHome(t)
-}

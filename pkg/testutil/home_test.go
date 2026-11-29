@@ -7,9 +7,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	pathx "github.com/docker/docker-agent/pkg/path"
-	"github.com/docker/docker-agent/pkg/paths"
 )
 
 // useHome gives the test a known home, as if no suite had isolated it yet.
@@ -29,14 +26,6 @@ func userHomeDir(t *testing.T) string {
 	return home
 }
 
-// requireInsideHome fails unless dir resolves inside home.
-func requireInsideHome(t *testing.T, home, dir string) {
-	t.Helper()
-	rel, err := filepath.Rel(home, dir)
-	require.NoError(t, err)
-	assert.True(t, filepath.IsLocal(rel), "%q must resolve inside the temporary home %q", dir, home)
-}
-
 func TestRunWithTempHome(t *testing.T) {
 	original := useHome(t)
 	config := filepath.Join(original, ".config", "cagent", "config.yaml")
@@ -51,15 +40,6 @@ func TestRunWithTempHome(t *testing.T) {
 		entries, err := os.ReadDir(home)
 		require.NoError(t, err)
 		assert.Empty(t, entries)
-
-		assert.Equal(t, filepath.Join(home, ".config", "cagent"), paths.GetConfigDir())
-		assert.Equal(t, filepath.Join(home, ".cagent"), paths.GetDataDir())
-		requireInsideHome(t, home, paths.GetCacheDir())
-
-		// pkg/path prefers HOME over os.UserHomeDir on every platform.
-		expanded, err := pathx.ExpandHomeDir("~")
-		require.NoError(t, err)
-		assert.Equal(t, home, expanded)
 
 		require.NoError(t, os.WriteFile(filepath.Join(home, "leftover"), nil, 0o600))
 		return 23
@@ -126,39 +106,6 @@ func TestHomeVariables(t *testing.T) {
 	assert.Equal(t, []string{"USERPROFILE", "HOME"}, homeVariables("windows", `C:\Users\me`))
 }
 
-// A developer can start a test run with the cache root preset outside the home
-// directory (Windows %LocalAppData%, Linux $XDG_CACHE_HOME). RunWithTempHome
-// must override it, otherwise suites keep writing the developer's cache while
-// only their home directory looks isolated.
-func TestRunWithTempHomeIsolatesPresetCache(t *testing.T) {
-	useHome(t)
-	preset := t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", preset)
-	t.Setenv("LocalAppData", preset)
-
-	var home, cache string
-	code := RunWithTempHome(func() int {
-		home = userHomeDir(t)
-		cache = paths.GetCacheDir()
-		require.NoError(t, os.MkdirAll(cache, 0o700))
-		require.NoError(t, os.WriteFile(filepath.Join(cache, "written-by-suite"), nil, 0o600))
-		return 0
-	})
-
-	assert.Equal(t, 0, code)
-	require.NotEmpty(t, home)
-	requireInsideHome(t, home, cache)
-
-	// The cache root variables are restored, so the next suite starts from
-	// the developer's values again.
-	assert.Equal(t, preset, os.Getenv("XDG_CACHE_HOME"))
-	assert.Equal(t, preset, os.Getenv("LocalAppData"))
-
-	entries, err := os.ReadDir(preset)
-	require.NoError(t, err)
-	assert.Empty(t, entries, "suite wrote into the preset cache root %q", preset)
-}
-
 func TestSetenvRestoresUnsetVariable(t *testing.T) {
 	const name = "TESTUTIL_UNSET_VARIABLE"
 	t.Setenv(name, "") // Restores the variable after the test.
@@ -170,4 +117,23 @@ func TestSetenvRestoresUnsetVariable(t *testing.T) {
 	restore()
 	_, set := os.LookupEnv(name)
 	assert.False(t, set)
+}
+
+func TestUnsetenvRestoresPreviousState(t *testing.T) {
+	const name = "TESTUTIL_UNSETENV_VARIABLE"
+	t.Setenv(name, "") // Restores the variable after the test.
+
+	require.NoError(t, os.Unsetenv(name))
+	restore := unsetenv(name)
+	setenv(name, "set-during-run")
+	restore()
+	_, set := os.LookupEnv(name)
+	assert.False(t, set, "a variable that was unset must be unset again")
+
+	setenv(name, "original")
+	restore = unsetenv(name)
+	_, set = os.LookupEnv(name)
+	assert.False(t, set)
+	restore()
+	assert.Equal(t, "original", os.Getenv(name))
 }

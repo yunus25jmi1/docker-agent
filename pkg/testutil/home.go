@@ -13,11 +13,42 @@ import (
 // tempHomeEnv marks a process tree that already runs with a temporary home.
 const tempHomeEnv = "TESTUTIL_TEMP_HOME"
 
+// xdgVariables redirect state away from HOME when set by the host.
+var xdgVariables = []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"}
+
 // envValue is one environment variable assignment RunWithTempHome makes while
 // a suite runs.
 type envValue struct {
 	name  string
 	value string
+}
+
+// ClearXDG unsets the XDG base-directory variables so tests that isolate state
+// via HOME keep resolving under it. Call it from TestMain in packages with a
+// custom TestMain; RunWithTempHome already does this.
+func ClearXDG() {
+	for _, name := range xdgVariables {
+		_ = os.Unsetenv(name)
+	}
+}
+
+// Setenver is implemented by *testing.T and *testing.B.
+type Setenver interface{ Setenv(key, value string) }
+
+// SetHome isolates state under home for a single test. HOME and USERPROFILE
+// are not enough on Windows, where config and data resolve from the
+// %APPDATA% and %LOCALAPPDATA% known folders, and XDG variables take
+// precedence everywhere.
+func SetHome(t Setenver, home string) {
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if runtime.GOOS == "windows" {
+		t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+		t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+	}
+	for _, name := range xdgVariables {
+		t.Setenv(name, "")
+	}
 }
 
 // RunWithTempHome runs a test suite with the home directory and the effective
@@ -49,6 +80,17 @@ func RunWithTempHome(run func() int) int {
 	restores := []func(){setenv(tempHomeEnv, home)}
 	for _, name := range homeVariables(runtime.GOOS, os.Getenv("HOME")) {
 		restores = append(restores, setenv(name, home))
+	}
+	if runtime.GOOS == "windows" {
+		restores = append(restores,
+			setenv("APPDATA", filepath.Join(home, "AppData", "Roaming")),
+			setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local")),
+		)
+	}
+	// XDG variables would otherwise point state at the developer's directories
+	// instead of the temporary home with which these tests are isolated.
+	for _, name := range xdgVariables {
+		restores = append(restores, unsetenv(name))
 	}
 	for _, variable := range cacheVariables(runtime.GOOS, home) {
 		restores = append(restores, setenv(variable.name, variable.value))
@@ -129,6 +171,22 @@ func withinDir(dir, path string) bool {
 func setenv(name, value string) (restore func()) {
 	previous, wasSet := os.LookupEnv(name)
 	if err := os.Setenv(name, value); err != nil {
+		panic(err)
+	}
+	return func() {
+		if wasSet {
+			_ = os.Setenv(name, previous)
+		} else {
+			_ = os.Unsetenv(name)
+		}
+	}
+}
+
+// unsetenv removes an environment variable and returns a function that
+// restores its previous value, if any.
+func unsetenv(name string) (restore func()) {
+	previous, wasSet := os.LookupEnv(name)
+	if err := os.Unsetenv(name); err != nil {
 		panic(err)
 	}
 	return func() {
